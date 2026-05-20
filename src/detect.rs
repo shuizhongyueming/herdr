@@ -359,26 +359,24 @@ fn detect_github_copilot(content: &str) -> AgentState {
 fn detect_kimi(content: &str) -> AgentState {
     let lower = content.to_lowercase();
 
-    // Blocked
-    if lower.contains("allow?")
-        || lower.contains("confirm?")
-        || lower.contains("approve?")
-        || lower.contains("proceed?")
-        || lower.contains("[y/n]")
-        || lower.contains("(y/n)")
+    // Blocked: Kimi approval/question panels.
+    // Hooks cover AskUserQuestion via PreToolUse tool_name detection;
+    // this is a fallback for when hooks are not installed or the panel
+    // is rendered by a mechanism that bypasses PreToolUse (e.g. subagent).
+    let has_approval_header = lower.contains("is requesting approval");
+    let has_approval_option = lower.contains("approve once")
+        || lower.contains("approve for this session")
+        || lower.contains("reject, tell the model");
+
+    let has_question_nav = lower.contains("◄/► switch question");
+    let has_question_submit = lower.contains("submit  esc exit");
+    let has_multi_select = lower.contains("space to toggle, enter to submit");
+
+    if (has_approval_header && has_approval_option)
+        || (has_question_nav && has_question_submit)
+        || has_multi_select
     {
         return AgentState::Blocked;
-    }
-
-    // Working
-    if lower.contains("thinking")
-        || lower.contains("processing")
-        || lower.contains("generating")
-        || lower.contains("waiting for response")
-        || lower.contains("ctrl+c to cancel")
-        || lower.contains("ctrl-c to cancel")
-    {
-        return AgentState::Working;
     }
 
     AgentState::Idle
@@ -1567,23 +1565,46 @@ mod tests {
     // ---- Kimi ----
 
     #[test]
-    fn kimi_waiting_approve() {
-        assert_eq!(detect_kimi("approve?"), AgentState::Blocked);
+    fn kimi_approval_panel() {
+        // Both header and an option must be present.
+        assert_eq!(
+            detect_kimi(
+                "Shell is requesting approval to run command:\n\nApprove once\nApprove for this session"
+            ),
+            AgentState::Blocked
+        );
+        assert_eq!(
+            detect_kimi(
+                "is requesting approval\nReject, tell the model what to do instead"
+            ),
+            AgentState::Blocked
+        );
+        // Header alone should NOT match.
+        assert_eq!(
+            detect_kimi("Shell is requesting approval to run command:"),
+            AgentState::Idle
+        );
+        // Option alone should NOT match.
+        assert_eq!(detect_kimi("Approve once"), AgentState::Idle);
     }
 
     #[test]
-    fn kimi_waiting_yn() {
-        assert_eq!(detect_kimi("continue? [y/n]"), AgentState::Blocked);
-    }
-
-    #[test]
-    fn kimi_working_thinking() {
-        assert_eq!(detect_kimi("thinking"), AgentState::Working);
-    }
-
-    #[test]
-    fn kimi_working_generating() {
-        assert_eq!(detect_kimi("generating code"), AgentState::Working);
+    fn kimi_question_panel() {
+        // Multi-question: navigation + submit hint.
+        assert_eq!(
+            detect_kimi("◄/► switch question  ▲/▼ select  ↵ submit  esc exit"),
+            AgentState::Blocked
+        );
+        // Navigation alone should NOT match.
+        assert_eq!(
+            detect_kimi("◄/► switch question"),
+            AgentState::Idle
+        );
+        // Multi-select hint alone IS sufficient (very specific).
+        assert_eq!(
+            detect_kimi("(SPACE to toggle, ENTER to submit)"),
+            AgentState::Blocked
+        );
     }
 
     #[test]

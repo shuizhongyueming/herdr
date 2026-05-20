@@ -398,6 +398,7 @@ pub enum IntegrationTarget {
     Codex,
     Opencode,
     Hermes,
+    Kimi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

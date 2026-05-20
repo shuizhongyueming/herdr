@@ -31,6 +31,10 @@ const HERMES_PLUGIN_INIT_INSTALL_NAME: &str = "__init__.py";
 const HERMES_PLUGIN_MANIFEST_ASSET: &str = include_str!("assets/hermes/plugin.yaml");
 const HERMES_PLUGIN_INIT_ASSET: &str = include_str!("assets/hermes/__init__.py");
 const HERMES_INTEGRATION_VERSION: u32 = 1;
+const KIMI_HOOK_INSTALL_NAME: &str = "herdr-agent-state.sh";
+const KIMI_HOOK_ASSET: &str = include_str!("assets/kimi/herdr-agent-state.sh");
+const KIMI_INTEGRATION_VERSION: u32 = 1;
+const KIMI_SHARE_DIR_ENV_VAR: &str = "KIMI_SHARE_DIR";
 const INTEGRATION_VERSION_MARKER: &str = "HERDR_INTEGRATION_VERSION=";
 
 #[derive(Debug)]
@@ -54,6 +58,12 @@ pub(crate) struct OpenCodeInstallPaths {
 #[derive(Debug)]
 pub(crate) struct HermesInstallPaths {
     pub plugin_dir: PathBuf,
+    pub config_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub(crate) struct KimiInstallPaths {
+    pub hook_path: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -136,6 +146,14 @@ pub(crate) struct HermesUninstallResult {
     pub updated_config: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct KimiUninstallResult {
+    pub hook_path: PathBuf,
+    pub config_path: PathBuf,
+    pub removed_hook_file: bool,
+    pub updated_config: bool,
+}
+
 pub(crate) fn apply_pane_env(cmd: &mut CommandBuilder, pane_id: PaneId) {
     cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
     cmd.env(HERDR_PANE_ID_ENV_VAR, format!("p_{}", pane_id.raw()));
@@ -192,6 +210,19 @@ pub(crate) fn install_target(
                 ),
                 format!(
                     "enabled hermes plugin in {}",
+                    installed.config_path.display()
+                ),
+            ]
+        }
+        crate::api::schema::IntegrationTarget::Kimi => {
+            let installed = install_kimi()?;
+            vec![
+                format!(
+                    "installed kimi integration hook to {}",
+                    installed.hook_path.display()
+                ),
+                format!(
+                    "ensured kimi config at {}",
                     installed.config_path.display()
                 ),
             ]
@@ -319,6 +350,33 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
+        crate::api::schema::IntegrationTarget::Kimi => {
+            let result = uninstall_kimi()?;
+            let mut messages = Vec::new();
+            if result.removed_hook_file {
+                messages.push(format!(
+                    "removed kimi hook at {}",
+                    result.hook_path.display()
+                ));
+            } else {
+                messages.push(format!(
+                    "no kimi hook found at {}",
+                    result.hook_path.display()
+                ));
+            }
+            if result.updated_config {
+                messages.push(format!(
+                    "removed herdr kimi hooks from {}",
+                    result.config_path.display()
+                ));
+            } else {
+                messages.push(format!(
+                    "no herdr kimi hooks found in {}",
+                    result.config_path.display()
+                ));
+            }
+            messages
+        }
     };
 
     crate::logging::integration_action("uninstall", integration_target_label(target), "ok");
@@ -334,6 +392,7 @@ pub(crate) fn integration_target_label(
         crate::api::schema::IntegrationTarget::Codex => "codex",
         crate::api::schema::IntegrationTarget::Opencode => "opencode",
         crate::api::schema::IntegrationTarget::Hermes => "hermes",
+        crate::api::schema::IntegrationTarget::Kimi => "kimi",
     }
 }
 
@@ -344,6 +403,7 @@ fn integration_target_command(target: crate::api::schema::IntegrationTarget) -> 
         crate::api::schema::IntegrationTarget::Codex => "codex",
         crate::api::schema::IntegrationTarget::Opencode => "opencode",
         crate::api::schema::IntegrationTarget::Hermes => "hermes",
+        crate::api::schema::IntegrationTarget::Kimi => "kimi",
     }
 }
 
@@ -417,7 +477,7 @@ fn integration_specs() -> [(
     crate::api::schema::IntegrationTarget,
     io::Result<PathBuf>,
     u32,
-); 5] {
+); 6] {
     [
         (
             crate::api::schema::IntegrationTarget::Pi,
@@ -443,6 +503,11 @@ fn integration_specs() -> [(
             crate::api::schema::IntegrationTarget::Hermes,
             hermes_plugin_dir().map(|dir| dir.join(HERMES_PLUGIN_INIT_INSTALL_NAME)),
             HERMES_INTEGRATION_VERSION,
+        ),
+        (
+            crate::api::schema::IntegrationTarget::Kimi,
+            kimi_dir().map(|dir| dir.join(KIMI_HOOK_INSTALL_NAME)),
+            KIMI_INTEGRATION_VERSION,
         ),
     ]
 }
@@ -780,6 +845,36 @@ pub(crate) fn install_hermes() -> io::Result<HermesInstallPaths> {
     })
 }
 
+pub(crate) fn install_kimi() -> io::Result<KimiInstallPaths> {
+    let dir = kimi_dir()?;
+    if !dir.is_dir() {
+        return Err(io::Error::other(format!(
+            "kimi config directory not found at {}. install kimi first",
+            dir.display()
+        )));
+    }
+
+    let hook_path = dir.join(KIMI_HOOK_INSTALL_NAME);
+    fs::write(&hook_path, KIMI_HOOK_ASSET)?;
+    make_executable(&hook_path)?;
+
+    let config_path = dir.join("config.toml");
+    let existing_config = if config_path.is_file() {
+        fs::read_to_string(&config_path)?
+    } else {
+        String::new()
+    };
+    let new_config = build_kimi_config_with_hooks(&existing_config, &hook_path, &config_path)?;
+    if new_config != existing_config {
+        fs::write(&config_path, new_config)?;
+    }
+
+    Ok(KimiInstallPaths {
+        hook_path,
+        config_path,
+    })
+}
+
 pub(crate) fn uninstall_pi() -> io::Result<PiUninstallResult> {
     let extension_path = pi_extension_dir()?.join(PI_EXTENSION_INSTALL_NAME);
     let removed_extension = remove_file_if_exists(&extension_path)?;
@@ -959,6 +1054,207 @@ pub(crate) fn uninstall_hermes() -> io::Result<HermesUninstallResult> {
         removed_plugin_dir,
         updated_config,
     })
+}
+
+pub(crate) fn uninstall_kimi() -> io::Result<KimiUninstallResult> {
+    let dir = kimi_dir()?;
+    let hook_path = dir.join(KIMI_HOOK_INSTALL_NAME);
+    let config_path = dir.join("config.toml");
+    let mut updated_config = false;
+
+    if config_path.is_file() {
+        let existing_config = fs::read_to_string(&config_path)?;
+        let new_config = remove_kimi_hooks_from_config(&existing_config, &hook_path, &config_path)?;
+        if new_config != existing_config {
+            fs::write(&config_path, new_config)?;
+            updated_config = true;
+        }
+    }
+
+    let removed_hook_file = remove_file_if_exists(&hook_path)?;
+
+    Ok(KimiUninstallResult {
+        hook_path,
+        config_path,
+        removed_hook_file,
+        updated_config,
+    })
+}
+
+fn build_kimi_config_with_hooks(
+    content: &str,
+    hook_path: &Path,
+    _config_path: &Path,
+) -> io::Result<String> {
+    let trailing_newline = content.ends_with('\n');
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let quoted = shell_single_quote(&hook_path.display().to_string());
+    let expected_hooks = kimi_expected_hooks(&quoted);
+
+    // Parse existing [[hooks]] blocks to detect duplicates.
+    let existing_hooks = parse_kimi_hooks_from_lines(&lines);
+
+    let mut missing = Vec::new();
+    for (event, command) in expected_hooks {
+        let already_exists = existing_hooks.iter().any(|(e, c)| e == event && c == &command);
+        if !already_exists {
+            missing.push((event, command));
+        }
+    }
+
+    if missing.is_empty() {
+        return Ok(content.to_string());
+    }
+
+    let mut result = content.trim_end_matches('\n').to_string();
+    if !result.is_empty() {
+        result.push('\n');
+        result.push('\n');
+    }
+
+    for (event, command) in missing {
+        result.push_str(&format!(
+            "[[hooks]]\nevent = \"{event}\"\ncommand = \"{command}\"\ntimeout = 5\n\n"
+        ));
+    }
+
+    // Normalize trailing newline to match original.
+    result = result.trim_end_matches('\n').to_string();
+    if trailing_newline || result.is_empty() {
+        result.push('\n');
+    }
+
+    Ok(result)
+}
+
+fn remove_kimi_hooks_from_config(
+    content: &str,
+    hook_path: &Path,
+    _config_path: &Path,
+) -> io::Result<String> {
+    if content.trim().is_empty() {
+        return Ok(content.to_string());
+    }
+
+    let trailing_newline = content.ends_with('\n');
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let quoted = shell_single_quote(&hook_path.display().to_string());
+    let prefix = format!("bash {quoted}");
+
+    let blocks = find_kimi_hooks_blocks(&lines);
+    let mut remove_set = std::collections::HashSet::new();
+
+    for (start, end) in blocks {
+        for line in &lines[start..end] {
+            let trimmed = line.trim();
+            if let Some(cmd) = trimmed
+                .strip_prefix("command = \"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                if cmd.starts_with(&prefix) {
+                    for i in start..end {
+                        remove_set.insert(i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if remove_set.is_empty() {
+        return Ok(content.to_string());
+    }
+
+    let mut result = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !remove_set.contains(&i) {
+            result.push(line.as_str());
+        }
+    }
+
+    let mut output = result.join("\n");
+    if trailing_newline || output.is_empty() {
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn kimi_expected_hooks(quoted_hook_path: &str) -> [(&'static str, String); 7] {
+    // Note: Kimi CLI does not expose a `PermissionRequest` hook event.
+    // Approval requests are handled by an independent `ApprovalRuntime`
+    // outside the hooks system. Therefore there is no `blocked` state hook;
+    // Herdr falls back to screen heuristics (detecting "allow?", "confirm?",
+    // "[y/n]", etc.) when Kimi is waiting for user approval.
+    [
+        ("SessionStart", format!("bash {quoted_hook_path} idle")),
+        ("UserPromptSubmit", format!("bash {quoted_hook_path} working")),
+        ("PreToolUse", format!("bash {quoted_hook_path} working")),
+        ("PostToolUse", format!("bash {quoted_hook_path} working")),
+        ("PostToolUseFailure", format!("bash {quoted_hook_path} working")),
+        ("Stop", format!("bash {quoted_hook_path} idle")),
+        ("SessionEnd", format!("bash {quoted_hook_path} release")),
+    ]
+}
+
+/// Returns true if the line is a TOML table header (`[table]` or `[[table]]`).
+fn is_toml_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=')
+}
+
+/// Find all `[[hooks]]` blocks in TOML lines.
+/// Returns Vec of (start_index, end_index_exclusive) for each block.
+fn find_kimi_hooks_blocks(lines: &[String]) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut current_start: Option<usize> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "[[hooks]]" {
+            if let Some(start) = current_start {
+                blocks.push((start, i));
+            }
+            current_start = Some(i);
+        } else if is_toml_table_header(trimmed) {
+            if let Some(start) = current_start {
+                blocks.push((start, i));
+                current_start = None;
+            }
+        }
+    }
+
+    if let Some(start) = current_start {
+        blocks.push((start, lines.len()));
+    }
+
+    blocks
+}
+
+/// Parse existing `[[hooks]]` blocks into (event, command) pairs.
+fn parse_kimi_hooks_from_lines(lines: &[String]) -> Vec<(String, String)> {
+    let mut hooks = Vec::new();
+    for (start, end) in find_kimi_hooks_blocks(lines) {
+        let mut event = None;
+        let mut command = None;
+        for line in &lines[start..end] {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed
+                .strip_prefix("event = \"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                event = Some(v.to_string());
+            } else if let Some(v) = trimmed
+                .strip_prefix("command = \"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                command = Some(v.to_string());
+            }
+        }
+        if let (Some(e), Some(c)) = (event, command) {
+            hooks.push((e, c));
+        }
+    }
+    hooks
 }
 
 fn ensure_hooks_object<'a>(
@@ -1406,6 +1702,10 @@ fn hermes_dir() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".hermes"))
 }
 
+fn kimi_dir() -> io::Result<PathBuf> {
+    config_dir_from_env_or_home(KIMI_SHARE_DIR_ENV_VAR, &[".kimi"])
+}
+
 fn hermes_plugin_dir() -> io::Result<PathBuf> {
     Ok(hermes_dir()?
         .join("plugins")
@@ -1432,6 +1732,7 @@ mod tests {
         std::env::remove_var(PI_CODING_AGENT_DIR_ENV_VAR);
         std::env::remove_var(CLAUDE_CONFIG_DIR_ENV_VAR);
         std::env::remove_var(CODEX_HOME_ENV_VAR);
+        std::env::remove_var(KIMI_SHARE_DIR_ENV_VAR);
     }
 
     fn unique_base() -> PathBuf {
@@ -2344,6 +2645,243 @@ mod tests {
         let err = install_hermes().unwrap_err().to_string();
 
         assert!(err.contains("hermes config directory not found"));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_writes_hook_and_updates_config() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        fs::write(kimi_dir.join("config.toml"), "default_model = \"kimi\"\n").unwrap();
+        std::env::set_var("HOME", &home);
+
+        let installed = install_kimi().unwrap();
+        let hook_content = fs::read_to_string(&installed.hook_path).unwrap();
+        let config = fs::read_to_string(&installed.config_path).unwrap();
+
+        assert_eq!(
+            installed.hook_path,
+            kimi_dir.join(KIMI_HOOK_INSTALL_NAME)
+        );
+        assert_eq!(hook_content, KIMI_HOOK_ASSET);
+        assert!(config.contains("default_model = \"kimi\""));
+        assert!(config.contains("event = \"SessionStart\""));
+        assert!(config.contains("event = \"UserPromptSubmit\""));
+        assert!(config.contains("event = \"PreToolUse\""));
+        assert!(config.contains("event = \"PostToolUse\""));
+        assert!(config.contains("event = \"PostToolUseFailure\""));
+        assert!(config.contains("event = \"Stop\""));
+        assert!(config.contains("event = \"SessionEnd\""));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_uses_kimi_share_dir_env() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let kimi_dir = base.join("custom-kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        std::env::set_var(KIMI_SHARE_DIR_ENV_VAR, &kimi_dir);
+
+        let installed = install_kimi().unwrap();
+
+        assert_eq!(installed.hook_path, kimi_dir.join(KIMI_HOOK_INSTALL_NAME));
+        assert_eq!(installed.config_path, kimi_dir.join("config.toml"));
+
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_is_idempotent_for_hook_entries() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        std::env::set_var("HOME", &home);
+
+        install_kimi().unwrap();
+        install_kimi().unwrap();
+
+        let config = fs::read_to_string(kimi_dir.join("config.toml")).unwrap();
+        assert_eq!(config.matches("event = \"SessionStart\"").count(), 1);
+        assert_eq!(config.matches("event = \"UserPromptSubmit\"").count(), 1);
+        assert_eq!(config.matches("event = \"Stop\"").count(), 1);
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn uninstall_kimi_removes_hook_and_config_entries() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        let hook_path = kimi_dir.join(KIMI_HOOK_INSTALL_NAME);
+        fs::write(&hook_path, KIMI_HOOK_ASSET).unwrap();
+        let quoted = shell_single_quote(&hook_path.display().to_string());
+        fs::write(
+            kimi_dir.join("config.toml"),
+            format!(
+                "default_model = \"kimi\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"bash /other.sh\"\nmatcher = \"\"\ntimeout = 5\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"bash {quoted} working\"\nmatcher = \"\"\ntimeout = 5\n",
+            ),
+        )
+        .unwrap();
+        std::env::set_var("HOME", &home);
+
+        let result = uninstall_kimi().unwrap();
+        let config = fs::read_to_string(kimi_dir.join("config.toml")).unwrap();
+
+        assert!(result.removed_hook_file);
+        assert!(result.updated_config);
+        assert!(!result.hook_path.exists());
+        assert!(config.contains("default_model = \"kimi\""));
+        assert!(config.contains("bash /other.sh"));
+        assert!(!config.contains("herdr-agent-state.sh"));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_preserves_user_comments_and_format() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        fs::write(
+            kimi_dir.join("config.toml"),
+            "# default model selection\ndefault_model = \"kimi\"\n\n# experimental features\nenable_thinking = true\n",
+        )
+        .unwrap();
+        std::env::set_var("HOME", &home);
+
+        let installed = install_kimi().unwrap();
+        let config = fs::read_to_string(&installed.config_path).unwrap();
+
+        assert!(config.contains("# default model selection"));
+        assert!(config.contains("# experimental features"));
+        assert!(config.contains("default_model = \"kimi\""));
+        assert!(config.contains("enable_thinking = true"));
+        assert!(config.contains("event = \"SessionStart\""));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_on_empty_config() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        fs::write(kimi_dir.join("config.toml"), "").unwrap();
+        std::env::set_var("HOME", &home);
+
+        let installed = install_kimi().unwrap();
+        let config = fs::read_to_string(&installed.config_path).unwrap();
+
+        assert!(config.contains("event = \"SessionStart\""));
+        assert!(config.contains("event = \"SessionEnd\""));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn uninstall_kimi_on_empty_config() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        fs::write(kimi_dir.join("config.toml"), "").unwrap();
+        std::env::set_var("HOME", &home);
+
+        let result = uninstall_kimi().unwrap();
+
+        assert!(!result.updated_config);
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn uninstall_kimi_is_idempotent() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join(".kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        let hook_path = kimi_dir.join(KIMI_HOOK_INSTALL_NAME);
+        fs::write(&hook_path, KIMI_HOOK_ASSET).unwrap();
+        let quoted = shell_single_quote(&hook_path.display().to_string());
+        fs::write(
+            kimi_dir.join("config.toml"),
+            format!(
+                "default_model = \"kimi\"\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"bash {quoted} working\"\ntimeout = 5\n",
+            ),
+        )
+        .unwrap();
+        std::env::set_var("HOME", &home);
+
+        let result1 = uninstall_kimi().unwrap();
+        assert!(result1.updated_config);
+
+        let result2 = uninstall_kimi().unwrap();
+        assert!(!result2.updated_config);
+
+        let config = fs::read_to_string(kimi_dir.join("config.toml")).unwrap();
+        assert!(config.contains("default_model = \"kimi\""));
+        assert!(!config.contains("herdr-agent-state.sh"));
+
+        std::env::remove_var("HOME");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_expands_tilde_in_kimi_share_dir_env() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        let kimi_dir = home.join("custom-kimi");
+        fs::create_dir_all(&kimi_dir).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var(KIMI_SHARE_DIR_ENV_VAR, "~/custom-kimi");
+
+        let installed = install_kimi().unwrap();
+
+        assert_eq!(installed.hook_path, kimi_dir.join(KIMI_HOOK_INSTALL_NAME));
+        assert_eq!(installed.config_path, kimi_dir.join("config.toml"));
+
+        std::env::remove_var("HOME");
+        clear_integration_path_env();
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn install_kimi_errors_when_config_dir_missing() {
+        let _lock = integration_env_lock();
+        let base = unique_base();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let err = install_kimi().unwrap_err().to_string();
+
+        assert!(err.contains("kimi config directory not found"));
 
         std::env::remove_var("HOME");
         let _ = fs::remove_dir_all(base);

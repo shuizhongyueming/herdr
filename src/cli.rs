@@ -1750,9 +1750,10 @@ fn parse_integration_target(
         "codex" => IntegrationTarget::Codex,
         "opencode" => IntegrationTarget::Opencode,
         "hermes" => IntegrationTarget::Hermes,
+        "kimi" => IntegrationTarget::Kimi,
         _ => {
             eprintln!("unknown integration target: {target}");
-            eprintln!("currently supported: pi, claude, codex, opencode, hermes");
+            eprintln!("currently supported: pi, claude, codex, opencode, hermes, kimi");
             return Ok(None);
         }
     };
@@ -2261,11 +2262,13 @@ fn print_integration_help() {
     eprintln!("  herdr integration install codex");
     eprintln!("  herdr integration install opencode");
     eprintln!("  herdr integration install hermes");
+    eprintln!("  herdr integration install kimi");
     eprintln!("  herdr integration uninstall pi");
     eprintln!("  herdr integration uninstall claude");
     eprintln!("  herdr integration uninstall codex");
     eprintln!("  herdr integration uninstall opencode");
     eprintln!("  herdr integration uninstall hermes");
+    eprintln!("  herdr integration uninstall kimi");
     eprintln!("  herdr integration status [--outdated-only]");
 }
 
